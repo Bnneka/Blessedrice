@@ -1,0 +1,404 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global Safety Net: Default-deny all paths unless explicitly permitted below
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // -------------------------------------------------------------------------
+    // Core Identity & Validation Primitives
+    // -------------------------------------------------------------------------
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isVerified() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isBootstrappedAdmin() {
+      return isVerified() && request.auth.token.email == 'bnneka82@gmail.com';
+    }
+
+    function isAdmin() {
+      return isBootstrappedAdmin() || (
+        isVerified() && (
+          exists(/databases/$(database)/documents/admins/$(request.auth.uid)) ||
+          (
+            exists(/databases/$(database)/documents/staff/$(request.auth.uid)) &&
+            get(/databases/$(database)/documents/staff/$(request.auth.uid)).data.role == 'admin' &&
+            get(/databases/$(database)/documents/staff/$(request.auth.uid)).data.active == true
+          )
+        )
+      );
+    }
+
+    function isActiveStaff() {
+      return isAdmin() || (
+        isVerified() &&
+        exists(/databases/$(database)/documents/staff/$(request.auth.uid)) &&
+        get(/databases/$(database)/documents/staff/$(request.auth.uid)).data.active == true
+      );
+    }
+
+    // -------------------------------------------------------------------------
+    // Schema Validation Blueprints (Anti-Update-Gap)
+    // -------------------------------------------------------------------------
+    function isValidAdminMarker(data) {
+      return data.keys().hasAll(['uid', 'grantedBy', 'createdAt']) &&
+        data.keys().hasOnly(['uid', 'grantedBy', 'createdAt']) &&
+        isValidId(data.uid) &&
+        isValidId(data.grantedBy) &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidStaffMember(data) {
+      return data.keys().hasAll(['uid', 'displayName', 'role', 'active', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['uid', 'displayName', 'role', 'active', 'inviteId', 'createdAt', 'updatedAt']) &&
+        isValidId(data.uid) &&
+        data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 80 &&
+        data.role in ['admin', 'salesperson'] &&
+        data.active is bool &&
+        (!('inviteId' in data) || isValidId(data.inviteId)) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidStaffPrivate(data) {
+      return data.keys().hasAll(['uid', 'email', 'createdAt']) &&
+        data.keys().hasOnly(['uid', 'email', 'createdAt']) &&
+        isValidId(data.uid) &&
+        data.email is string && data.email.size() >= 3 && data.email.size() <= 160 &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidTeamInvite(data) {
+      return data.keys().hasAll(['email', 'displayName', 'role', 'invitedBy', 'createdAt']) &&
+        data.keys().hasOnly(['email', 'displayName', 'role', 'invitedBy', 'createdAt']) &&
+        data.email is string && data.email.size() >= 3 && data.email.size() <= 160 &&
+        data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 80 &&
+        data.role in ['admin', 'salesperson'] &&
+        isValidId(data.invitedBy) &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidAccessRequest(data) {
+      return data.keys().hasAll(['uid', 'displayName', 'email', 'status', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['uid', 'displayName', 'email', 'status', 'createdAt', 'updatedAt']) &&
+        isValidId(data.uid) &&
+        data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 80 &&
+        data.email is string && data.email.size() >= 3 && data.email.size() <= 160 &&
+        data.status in ['pending', 'approved', 'declined'] &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidWarehouseIndex(data) {
+      return data.keys().hasAll(['itemIds', 'adminUids', 'updatedAt']) &&
+        data.keys().hasOnly(['itemIds', 'adminUids', 'updatedAt']) &&
+        data.itemIds is list && data.itemIds.size() <= 100 &&
+        (data.itemIds.size() == 0 || (data.itemIds[0] is string && data.itemIds[0].size() <= 128)) &&
+        data.adminUids is list && data.adminUids.size() <= 20 &&
+        (data.adminUids.size() == 0 || (data.adminUids[0] is string && data.adminUids[0].size() <= 128)) &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidRiceInventoryItem(data) {
+      return data.keys().hasAll(['sku', 'name', 'category', 'bagWeightKg', 'unitPrice', 'stockBags', 'reorderLevel', 'supplier', 'updatedBy', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['sku', 'name', 'category', 'bagWeightKg', 'unitPrice', 'stockBags', 'reorderLevel', 'supplier', 'updatedBy', 'createdAt', 'updatedAt']) &&
+        data.sku is string && data.sku.size() >= 2 && data.sku.size() <= 32 && data.sku.matches('^[a-zA-Z0-9_\\-]+$') &&
+        data.name is string && data.name.size() >= 2 && data.name.size() <= 80 &&
+        data.category in ['White Rice', 'Parboiled', 'Basmati', 'Jasmine', 'Brown Rice', 'Broken Rice'] &&
+        data.bagWeightKg is number && data.bagWeightKg > 0 && data.bagWeightKg <= 500 &&
+        data.unitPrice is number && data.unitPrice > 0 && data.unitPrice <= 1000000 &&
+        data.stockBags is number && data.stockBags >= 0 && data.stockBags <= 1000000 &&
+        data.reorderLevel is number && data.reorderLevel >= 0 && data.reorderLevel <= 100000 &&
+        data.supplier is string && data.supplier.size() >= 1 && data.supplier.size() <= 80 &&
+        isValidId(data.updatedBy) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidSaleRecord(data) {
+      return data.keys().hasAll(['receiptNumber', 'itemId', 'sku', 'itemName', 'bagWeightKg', 'quantity', 'unitPrice', 'totalAmount', 'customerName', 'paymentMethod', 'salespersonId', 'salespersonName', 'adminUids', 'status', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['receiptNumber', 'itemId', 'sku', 'itemName', 'bagWeightKg', 'quantity', 'unitPrice', 'totalAmount', 'customerName', 'paymentMethod', 'salespersonId', 'salespersonName', 'adminUids', 'status', 'soldAt', 'entryType', 'createdAt', 'updatedAt']) &&
+        data.receiptNumber is string && data.receiptNumber.size() >= 4 && data.receiptNumber.size() <= 32 && data.receiptNumber.matches('^[a-zA-Z0-9_\\-]+$') &&
+        isValidId(data.itemId) &&
+        data.sku is string && data.sku.size() >= 2 && data.sku.size() <= 32 && data.sku.matches('^[a-zA-Z0-9_\\-]+$') &&
+        data.itemName is string && data.itemName.size() >= 2 && data.itemName.size() <= 80 &&
+        data.bagWeightKg is number && data.bagWeightKg > 0 && data.bagWeightKg <= 500 &&
+        data.quantity is number && data.quantity > 0 && data.quantity <= 10000 &&
+        data.unitPrice is number && data.unitPrice > 0 && data.unitPrice <= 1000000 &&
+        data.totalAmount is number && data.totalAmount >= (data.quantity * data.unitPrice) - 0.01 && data.totalAmount <= (data.quantity * data.unitPrice) + 0.01 &&
+        data.customerName is string && data.customerName.size() >= 2 && data.customerName.size() <= 80 &&
+        data.paymentMethod in ['Cash', 'Bank Transfer', 'Credit'] &&
+        isValidId(data.salespersonId) &&
+        data.salespersonName is string && data.salespersonName.size() >= 1 && data.salespersonName.size() <= 80 &&
+        data.adminUids is list && data.adminUids.size() <= 20 &&
+        (data.adminUids.size() == 0 || (data.adminUids[0] is string && data.adminUids[0].size() <= 128)) &&
+        data.status in ['completed', 'voided'] &&
+        (!('soldAt' in data) || data.soldAt is timestamp) &&
+        (!('entryType' in data) || data.entryType in ['live', 'historical']) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidRestockLog(data) {
+      return data.keys().hasAll(['itemId', 'itemName', 'bagsAdded', 'note', 'recordedBy', 'recordedByName', 'adminUids', 'createdAt']) &&
+        data.keys().hasOnly(['itemId', 'itemName', 'bagsAdded', 'note', 'recordedBy', 'recordedByName', 'adminUids', 'restockedAt', 'createdAt']) &&
+        isValidId(data.itemId) &&
+        data.itemName is string && data.itemName.size() >= 2 && data.itemName.size() <= 80 &&
+        data.bagsAdded is number && data.bagsAdded > 0 && data.bagsAdded <= 100000 &&
+        data.note is string && data.note.size() <= 160 &&
+        isValidId(data.recordedBy) &&
+        data.recordedByName is string && data.recordedByName.size() >= 1 && data.recordedByName.size() <= 80 &&
+        data.adminUids is list && data.adminUids.size() <= 20 &&
+        (data.adminUids.size() == 0 || (data.adminUids[0] is string && data.adminUids[0].size() <= 128)) &&
+        (!('restockedAt' in data) || data.restockedAt is timestamp) &&
+        data.createdAt is timestamp;
+    }
+
+    // -------------------------------------------------------------------------
+    // Collection Rules
+    // -------------------------------------------------------------------------
+
+    match /admins/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isBootstrappedAdmin();
+      allow create: if isValidId(userId) &&
+        isValidAdminMarker(incoming()) &&
+        incoming().uid == userId &&
+        incoming().grantedBy == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        (isAdmin() || (isOwner(userId) && isBootstrappedAdmin()));
+      allow delete: if isValidId(userId) && isAdmin() && userId != request.auth.uid;
+      allow update: if false;
+    }
+
+    match /staff/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isVerified() && (isBootstrappedAdmin() || resource.data.uid == request.auth.uid);
+      allow create: if isValidId(userId) &&
+        isValidStaffMember(incoming()) &&
+        incoming().uid == userId &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        (
+          isAdmin() ||
+          (
+            isOwner(userId) &&
+            isBootstrappedAdmin() &&
+            incoming().role == 'admin' &&
+            incoming().active == true
+          ) ||
+          (
+            isOwner(userId) &&
+            ('inviteId' in incoming()) &&
+            exists(/databases/$(database)/documents/invites/$(incoming().inviteId)) &&
+            get(/databases/$(database)/documents/invites/$(incoming().inviteId)).data.email == request.auth.token.email &&
+            incoming().role == get(/databases/$(database)/documents/invites/$(incoming().inviteId)).data.role &&
+            incoming().active == true
+          )
+        );
+      allow update: if isValidId(userId) &&
+        isValidStaffMember(incoming()) &&
+        incoming().uid == existing().uid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          (
+            isAdmin() &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['role', 'active', 'displayName', 'updatedAt'])
+          ) ||
+          (
+            isOwner(userId) &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'updatedAt'])
+          )
+        );
+      allow delete: if isValidId(userId) && isAdmin() && userId != request.auth.uid;
+    }
+
+    match /staff_private/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isBootstrappedAdmin();
+      allow create: if isValidId(userId) &&
+        isValidStaffPrivate(incoming()) &&
+        incoming().uid == userId &&
+        incoming().createdAt == request.time &&
+        (isAdmin() || (isOwner(userId) && incoming().email == request.auth.token.email));
+      allow update: if false;
+      allow delete: if isValidId(userId) && isAdmin();
+    }
+
+    match /invites/{inviteId} {
+      allow get: if isValidId(inviteId) && (
+        isAdmin() ||
+        (isVerified() && (resource == null || resource.data.email == request.auth.token.email))
+      );
+      allow list: if isBootstrappedAdmin();
+      allow create: if isValidId(inviteId) &&
+        isAdmin() &&
+        isValidTeamInvite(incoming()) &&
+        incoming().invitedBy == request.auth.uid &&
+        incoming().createdAt == request.time;
+      allow update: if isValidId(inviteId) &&
+        isAdmin() &&
+        isValidTeamInvite(incoming()) &&
+        incoming().email == existing().email &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['role', 'displayName']);
+      allow delete: if isValidId(inviteId) && isAdmin();
+    }
+
+    match /access_requests/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isBootstrappedAdmin();
+      allow create: if isValidId(userId) &&
+        isOwner(userId) &&
+        isValidAccessRequest(incoming()) &&
+        incoming().uid == userId &&
+        incoming().email == request.auth.token.email &&
+        incoming().status == 'pending' &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isValidId(userId) &&
+        isAdmin() &&
+        isValidAccessRequest(incoming()) &&
+        existing().status == 'pending' &&
+        incoming().uid == existing().uid &&
+        incoming().email == existing().email &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']);
+      allow delete: if isValidId(userId) && (isOwner(userId) || isAdmin());
+    }
+
+    match /warehouse/{docId} {
+      allow get: if isValidId(docId) && docId == 'index' && isActiveStaff();
+      allow list: if false;
+      allow create: if isValidId(docId) &&
+        docId == 'index' &&
+        isAdmin() &&
+        isValidWarehouseIndex(incoming()) &&
+        incoming().updatedAt == request.time;
+      allow update: if isValidId(docId) &&
+        docId == 'index' &&
+        isAdmin() &&
+        isValidWarehouseIndex(incoming()) &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['itemIds', 'adminUids', 'updatedAt']);
+      allow delete: if false;
+    }
+
+    match /inventory/{itemId} {
+      allow get: if isValidId(itemId) && isActiveStaff();
+      allow list: if isBootstrappedAdmin();
+      allow create: if isValidId(itemId) &&
+        isAdmin() &&
+        isValidRiceInventoryItem(incoming()) &&
+        incoming().updatedBy == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isValidId(itemId) &&
+        isActiveStaff() &&
+        isValidRiceInventoryItem(incoming()) &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedBy == request.auth.uid &&
+        incoming().updatedAt == request.time &&
+        (
+          (
+            isAdmin() &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['sku', 'name', 'category', 'bagWeightKg', 'unitPrice', 'stockBags', 'reorderLevel', 'supplier', 'updatedBy', 'updatedAt'])
+          ) ||
+          (
+            incoming().diff(existing()).affectedKeys().hasOnly(['stockBags', 'updatedBy', 'updatedAt']) &&
+            incoming().stockBags < existing().stockBags &&
+            incoming().stockBags >= 0
+          )
+        );
+      allow delete: if isValidId(itemId) && isAdmin();
+    }
+
+    match /sales/{saleId} {
+      allow get: if isValidId(saleId) && isActiveStaff() && (
+        isAdmin() || resource.data.salespersonId == request.auth.uid
+      );
+      allow list: if isVerified() && (
+        isBootstrappedAdmin() ||
+        resource.data.salespersonId == request.auth.uid ||
+        request.auth.uid in resource.data.adminUids
+      );
+      allow create: if isValidId(saleId) &&
+        isActiveStaff() &&
+        isValidSaleRecord(incoming()) &&
+        incoming().status == 'completed' &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        (!('soldAt' in incoming()) || incoming().soldAt <= request.time) &&
+        exists(/databases/$(database)/documents/inventory/$(incoming().itemId)) &&
+        (
+          (
+            (!('entryType' in incoming()) || incoming().entryType == 'live') &&
+            incoming().salespersonId == request.auth.uid &&
+            get(/databases/$(database)/documents/inventory/$(incoming().itemId)).data.stockBags >= incoming().quantity &&
+            getAfter(/databases/$(database)/documents/inventory/$(incoming().itemId)).data.stockBags ==
+              get(/databases/$(database)/documents/inventory/$(incoming().itemId)).data.stockBags - incoming().quantity
+          ) ||
+          (
+            isAdmin() &&
+            ('entryType' in incoming()) &&
+            incoming().entryType == 'historical' &&
+            ('soldAt' in incoming())
+          )
+        );
+      allow update: if isValidId(saleId) &&
+        isAdmin() &&
+        isValidSaleRecord(incoming()) &&
+        existing().status == 'completed' &&
+        incoming().status == 'voided' &&
+        incoming().salespersonId == existing().salespersonId &&
+        incoming().itemId == existing().itemId &&
+        incoming().quantity == existing().quantity &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']) &&
+        getAfter(/databases/$(database)/documents/inventory/$(existing().itemId)).data.stockBags ==
+          get(/databases/$(database)/documents/inventory/$(existing().itemId)).data.stockBags + existing().quantity;
+      allow delete: if isValidId(saleId) && isAdmin() && ('entryType' in existing()) && existing().entryType == 'historical';
+    }
+
+    match /restock_logs/{logId} {
+      allow get: if isValidId(logId) && isAdmin();
+      allow list: if isVerified() && (
+        isBootstrappedAdmin() ||
+        request.auth.uid in resource.data.adminUids
+      );
+      allow create: if isValidId(logId) &&
+        isAdmin() &&
+        isValidRestockLog(incoming()) &&
+        incoming().recordedBy == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        exists(/databases/$(database)/documents/inventory/$(incoming().itemId));
+      allow update, delete: if false;
+    }
+  }
+}
